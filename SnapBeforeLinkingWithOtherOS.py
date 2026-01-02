@@ -6,7 +6,9 @@ import logging
 import subprocess
 import argparse
 import glob
+import sys
 from typing import List, Tuple, Optional
+import tempfile
 
 class CustomLogger(logging.Logger):
     def __init__(self, name, log_filename):
@@ -86,12 +88,73 @@ def setup_logger(log_folder: str, log_date: str) -> Tuple[logging.Logger, loggin
 
     return logger, error_logger, err_filepath
 
+def choose_log_folder(preferred_root_folder: str, fallback_folder: str | None = None) -> str:
+    """
+    If running as root, use preferred_root_folder.
+    If not root, use fallback_folder or a temp directory.
+    Ensures the returned folder exists and is writable.
+    """
+    is_root = (os.geteuid() == 0)
 
-def _run_cmd(cmd: List[str]) -> subprocess.CompletedProcess:
+    if is_root:
+        os.makedirs(preferred_root_folder, exist_ok=True)
+        return preferred_root_folder
+
+    # Not root: use fallback
+    if fallback_folder is None:
+        fallback_folder = os.path.join(tempfile.gettempdir(), "SnapBeforeWatchTower")
+
+    os.makedirs(fallback_folder, exist_ok=True)
+    return fallback_folder
+
+def pick_log_folder(preferred_folder: str, fallback_name: str = "SnapBeforeWatchTower") -> str:
     """
-    Helper: run a command and capture stdout/stderr as text.
+    Prefer the folder next to the script (preferred_folder).
+    If it can't be created or isn't writable, fall back to /tmp/<fallback_name>.
     """
-    return subprocess.run(cmd, capture_output=True, text=True)
+    def _ensure_writable(path: str) -> bool:
+        try:
+            os.makedirs(path, exist_ok=True)
+            # Write test file to confirm real writability (ACLs, read-only mounts, etc.)
+            test_path = os.path.join(path, ".write_test")
+            with open(test_path, "w", encoding="utf-8") as f:
+                f.write("ok")
+            os.remove(test_path)
+            return True
+        except Exception:
+            return False
+
+    if _ensure_writable(preferred_folder):
+        return preferred_folder
+
+    tmp_folder = os.path.join(tempfile.gettempdir(), fallback_name)
+    os.makedirs(tmp_folder, exist_ok=True)
+    return tmp_folder
+
+class CommandError(RuntimeError):
+    def __init__(self, cmd, returncode, stdout, stderr):
+        super().__init__(f"Command failed ({returncode}): {' '.join(cmd)}")
+        self.cmd = cmd
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+def run_cmd(cmd, logger=None, error_logger=None, check=True):
+    """
+    Runs a command with captured stdout/stderr so the terminal doesn't get spammed.
+    If check=True, raises CommandError on failure.
+    """
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+
+    if proc.returncode != 0:
+        if error_logger:
+            error_logger.error(f"Command failed: {' '.join(cmd)} (rc={proc.returncode})")
+            if proc.stderr.strip():
+                error_logger.error(proc.stderr.strip())
+        if check:
+            raise CommandError(cmd, proc.returncode, proc.stdout, proc.stderr)
+
+    return proc
 
 def get_newest_files(log_dir, prefix):
     files = glob.glob(os.path.join(log_dir, f"{prefix}*"))
@@ -256,7 +319,7 @@ def delete_old_snapshots(
 
     # List snapshots (non-recursive, matching your current behavior)
     # If you want recursive, change to: ["zfs","list","-H","-t","snapshot","-o","name","-r",dataset]
-    proc = _run_cmd(["zfs", "list", "-H", "-t", "snapshot", "-o", "name", dataset])
+    proc = run_cmd(["zfs", "list", "-H", "-t", "snapshot", "-o", "name", dataset], logger, error_logger, check=True)
     if proc.returncode != 0:
         error_logger.error(f"Error listing snapshots for {dataset}: {proc.stderr.strip()}")
         return
@@ -293,11 +356,12 @@ def delete_old_snapshots(
     to_delete = [s for ts, s in snaps if (s not in keep_set and ts < cutoff)]
 
     for snap_name in to_delete:
-        dproc = _run_cmd(["zfs", "destroy", snap_name])
-        if dproc.returncode == 0:
-            logger.info(f"Deleted snapshot: {snap_name}")
-        else:
-            error_logger.error(f"Error deleting snapshot {snap_name}: {dproc.stderr.strip()}")
+        run_cmd(
+            ["zfs", "destroy", snap_name],
+            logger=logger,
+            error_logger=error_logger,
+            check=True,   # 👈 this is the important part
+        )
 
 
 def delete_old_files(
@@ -372,14 +436,56 @@ def print_separator(logger, error_logger=None):
         error_logger.error(separator)
     else:
         logger.info(separator)
-        
-def save_docker_image_digests():
-    log_folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+
+def save_docker_image_digests(
+    logger: logging.Logger,
+    error_logger: logging.Logger,
+    log_folder: str,
+    log_date: str,
+) -> Optional[str]:
+    """
+    Save `docker images --digests` output to a .digest file that shares the same
+    timestamp as the .log/.err group for this run.
+
+    Returns the digest filepath on success, or None on failure.
+    """
     os.makedirs(log_folder, exist_ok=True)
-    filename = f"SnapBeforeWatchTower-Date-{datetime.datetime.now().strftime('%Y-%m-%d_%H_%M_%S')}.digest"
+
+    filename = f"SnapBeforeWatchTower-Date-{log_date}.digest"
     filepath = os.path.join(log_folder, filename)
-    with open(filepath, "w") as file:
-        subprocess.run(["docker", "images", "--digests"], stdout=file)
+
+    # Run docker and capture output
+    proc = subprocess.run(
+        ["docker", "images", "--digests"],
+        capture_output=True,
+        text=True,
+    )
+
+    if proc.returncode != 0:
+        # Don’t leave behind an empty/partial file
+        try:
+            if os.path.exists(filepath):
+                os.remove(filepath)
+        except Exception:
+            pass
+
+        error_logger.error("Failed to collect docker image digests.")
+        if proc.stderr.strip():
+            error_logger.error(proc.stderr.strip())
+        else:
+            error_logger.error("No stderr from docker. Is the Docker daemon running?")
+        return None
+
+    # Write output only on success
+    try:
+        with open(filepath, "w", encoding="utf-8") as f:
+            f.write(proc.stdout)
+        logger.info(f"Wrote docker image digests: {filepath}")
+        return filepath
+    except Exception as e:
+        error_logger.error(f"Failed to write digest file {filepath}: {e}")
+        return None
+
 
 def main():
     global err_filepath  # Use the global variable
@@ -391,20 +497,40 @@ def main():
     parser.add_argument('--send-mail', metavar='EMAIL', help='Send an email notification to the specified email address')
     
     args = parser.parse_args()
-
+        
     log_date = datetime.datetime.now().strftime('%Y-%m-%d_%H_%M_%S')
-    log_folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
-    os.makedirs(log_folder, exist_ok=True)
+    # Pick log folder: root-only folder if root, otherwise /tmp fallback
+    SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+    preferred_log_folder = os.path.join(SCRIPT_DIR, "logs")
+    log_folder = pick_log_folder(preferred_log_folder)
 
     # Create separate loggers for main logs and error logs
     logger, error_logger, err_filepath = setup_logger(log_folder, log_date)
+
+    # If not root: log once, optionally mail, and exit BEFORE running zfs/docker/etc.
+    if os.geteuid() != 0:
+        msg = (
+            "This script must be run as root (sudo). "
+            f"Logs were written to: {log_folder} (fallback, because not root)."
+        )
+        error_logger.error(msg)
+
+        # Optional: send a minimal mail even when not root.
+        # (Attach the fallback logs from /tmp if you want.)
+        try:
+            MailTo(logger=logger, error_logger=error_logger, log_folder=log_folder)
+        except Exception as mail_e:
+            error_logger.error(f"Additionally failed to send mail: {mail_e}")
+
+        # Clean exit so you don't flood the terminal with zfs permission errors
+        sys.exit(1)
 
     with open(args.file, "r") as file:
         datasets = file.read().splitlines()
 
     try:
         if args.command == 'create':
-            save_docker_image_digests()
+            save_docker_image_digests(logger, error_logger, log_folder, log_date)
             print_separator(logger)
             logger.info("Starting snapshot creation...")
             for dataset in datasets:
@@ -425,11 +551,13 @@ def main():
             delete_old_files(logger, error_logger, log_folder, args.older_than, args.retain_count)
 
     except Exception as e:
-        print_separator(logger, error_logger)
-        error_logger.exception("An error occurred:")
-        print_separator(logger, error_logger)
-        if args.send_mail:
-            MailTo(logger, error_logger, args.send_mail)
+        error_logger.error(f"Fatal error: {e}")
+        # Always attempt mail, even if partial
+        try:
+            MailTo(logger, error_logger, log_folder=log_folder)  # whatever your signature is
+        except Exception as mail_e:
+            error_logger.error(f"Additionally failed to send mail: {mail_e}")
+        raise  # or sys.exit(1)
 
     finally:
         # Check if the .err file is empty, and remove it if it is
