@@ -107,15 +107,17 @@ def choose_log_folder(preferred_root_folder: str, fallback_folder: str | None = 
     os.makedirs(fallback_folder, exist_ok=True)
     return fallback_folder
 
-def pick_log_folder(preferred_folder: str, fallback_name: str = "SnapBeforeWatchTower") -> str:
+def pick_log_folder(script_log_folder: str, tmp_name: str = "SnapBeforeWatchTower") -> str:
     """
-    Prefer the folder next to the script (preferred_folder).
-    If it can't be created or isn't writable, fall back to /tmp/<fallback_name>.
+    Policy:
+      - If NOT root: always use /tmp/<tmp_name>
+      - If root: try <script>/logs; if not writable, fall back to /tmp/<tmp_name>
     """
+    tmp_folder = os.path.join(tempfile.gettempdir(), tmp_name)
+
     def _ensure_writable(path: str) -> bool:
         try:
             os.makedirs(path, exist_ok=True)
-            # Write test file to confirm real writability (ACLs, read-only mounts, etc.)
             test_path = os.path.join(path, ".write_test")
             with open(test_path, "w", encoding="utf-8") as f:
                 f.write("ok")
@@ -124,10 +126,14 @@ def pick_log_folder(preferred_folder: str, fallback_name: str = "SnapBeforeWatch
         except Exception:
             return False
 
-    if _ensure_writable(preferred_folder):
-        return preferred_folder
+    if os.geteuid() != 0:
+        os.makedirs(tmp_folder, exist_ok=True)
+        return tmp_folder
 
-    tmp_folder = os.path.join(tempfile.gettempdir(), fallback_name)
+    # root path
+    if _ensure_writable(script_log_folder):
+        return script_log_folder
+
     os.makedirs(tmp_folder, exist_ok=True)
     return tmp_folder
 
@@ -195,8 +201,7 @@ def send_mail(subject, body, recipient, attachment_files=None):
 # In case one needs to be notified of errors
 #
 # FIx and make sure to make it possible to send error message even if .out file is not created yet
-def MailTo(logger, error_logger, recipient):
-    log_folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+def MailTo(logger, error_logger, recipient, log_folder):
     
     print_separator(logger)
 
@@ -355,6 +360,14 @@ def delete_old_snapshots(
     # Only delete snapshots not in keep_set AND older than cutoff
     to_delete = [s for ts, s in snaps if (s not in keep_set and ts < cutoff)]
 
+    logger.info(f"[{dataset}] Found {len(snaps)} matching snapshots (retain_count={retain_count}).")
+    logger.info(f"[{dataset}] Cutoff time: {cutoff.strftime('%Y-%m-%d %H:%M:%S')}  (older_than={older_than})")
+    logger.info(f"[{dataset}] Will delete {len(to_delete)} snapshot(s).")
+
+    if not to_delete:
+        logger.info(f"[{dataset}] Nothing to delete.")
+        return
+
     for snap_name in to_delete:
         run_cmd(
             ["zfs", "destroy", snap_name],
@@ -362,6 +375,7 @@ def delete_old_snapshots(
             error_logger=error_logger,
             check=True,   # 👈 this is the important part
         )
+        logger.info(f"[{dataset}] Deleted snapshot: {snap_name}")
 
 
 def delete_old_files(
@@ -518,7 +532,7 @@ def main():
         # Optional: send a minimal mail even when not root.
         # (Attach the fallback logs from /tmp if you want.)
         try:
-            MailTo(logger=logger, error_logger=error_logger, log_folder=log_folder)
+            MailTo(logger, error_logger, recipient=args.send_mail, log_folder=log_folder)
         except Exception as mail_e:
             error_logger.error(f"Additionally failed to send mail: {mail_e}")
 
@@ -554,7 +568,7 @@ def main():
         error_logger.error(f"Fatal error: {e}")
         # Always attempt mail, even if partial
         try:
-            MailTo(logger, error_logger, log_folder=log_folder)  # whatever your signature is
+            MailTo(logger, error_logger, recipient=args.send_mail, log_folder=log_folder)  # whatever your signature is
         except Exception as mail_e:
             error_logger.error(f"Additionally failed to send mail: {mail_e}")
         raise  # or sys.exit(1)
