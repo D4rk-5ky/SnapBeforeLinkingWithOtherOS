@@ -10,7 +10,6 @@ import sys
 from typing import List, Tuple, Optional
 import tempfile
 
-
 def setup_logger(log_folder: str, log_date: str, prefix: str) -> Tuple[logging.Logger, logging.Logger, str]:
     """
     Creates two loggers:
@@ -90,11 +89,9 @@ def pick_log_folder(script_log_folder: str, tmp_name: str) -> str:
     return tmp_folder
 
 
-
 def script_base_name() -> str:
     """Return script name without extension, safe for filenames."""
     base = os.path.splitext(os.path.basename(__file__))[0]
-    # Replace spaces or weird chars just in case
     return re.sub(r"[^A-Za-z0-9._-]+", "_", base)
 
 
@@ -115,14 +112,6 @@ def run_cmd(
     log_stdout: bool = True,
     log_stderr: bool = True,
 ):
-    """
-    Run a system command with robust logging.
-
-    - Command is logged at DEBUG
-    - stdout logged at DEBUG (optional)
-    - stderr logged at ERROR on failure
-    - Raises CommandError if check=True and returncode != 0
-    """
     if logger:
         logger.debug(f"Running command: {' '.join(cmd)}")
 
@@ -140,9 +129,7 @@ def run_cmd(
             logger.debug(f"Command stdout:\n{stdout}")
     else:
         if error_logger:
-            error_logger.error(
-                f"Command failed (rc={proc.returncode}): {' '.join(cmd)}"
-            )
+            error_logger.error(f"Command failed (rc={proc.returncode}): {' '.join(cmd)}")
             if log_stderr and stderr:
                 error_logger.error(f"stderr:\n{stderr}")
             if log_stdout and stdout:
@@ -152,6 +139,7 @@ def run_cmd(
             raise CommandError(cmd, proc.returncode, stdout, stderr)
 
     return proc
+
 
 def get_newest_files(log_dir: str, prefix: str):
     files = glob.glob(os.path.join(log_dir, f"{prefix}*"))
@@ -170,18 +158,6 @@ def get_newest_files(log_dir: str, prefix: str):
             break
 
     return newest_log, newest_err
-
-
-def read_hostnames(path: str) -> List[str]:
-    """Read hostnames (one per line), ignoring blanks and # comments."""
-    with open(path, "r", encoding="utf-8") as f:
-        out: List[str] = []
-        for ln in f.read().splitlines():
-            ln = ln.strip()
-            if not ln or ln.startswith("#"):
-                continue
-            out.append(ln)
-    return out
 
 
 def send_mail(subject, body, recipient, attachment_files=None):
@@ -206,6 +182,7 @@ def print_separator(logger, error_logger=None):
 
 def log_blank_line(logger: logging.Logger):
     logger.info("")
+
 
 def WasMailSent(logger, error_logger, MailExitCode, popenstderr):
     if MailExitCode == 0:
@@ -240,160 +217,20 @@ def MailTo(
     if intro:
         body += intro.strip() + "\n\n"
 
+    # attach .err only if non-empty
     if newest_err and os.path.isfile(newest_err) and os.path.getsize(newest_err) > 0:
         attachment_files.append(newest_err)
         with open(newest_err, 'r', encoding="utf-8") as err_file:
             body += "----------\n\n.err file\n" + err_file.read()
 
-    if newest_log:
+    if newest_log and os.path.isfile(newest_log):
         attachment_files.append(newest_log)
-        if os.path.isfile(newest_log):
-            with open(newest_log, 'r', encoding="utf-8") as log_file:
-                body += "----------\n\n.log file\n" + log_file.read()
+        with open(newest_log, 'r', encoding="utf-8") as log_file:
+            body += "----------\n\n.log file\n" + log_file.read()
 
     mail_exit_code, stderr_output = send_mail(subject, body, recipient, attachment_files)
     WasMailSent(logger, error_logger, mail_exit_code, stderr_output)
 
-
-
-def parse_syncoid_ts(ts: str) -> datetime.datetime:
-    """
-    Parse: YYYY-MM-DD:HH:MM:SS-GMT(+|-)HH:MM
-    Examples:
-      2023-09-09:15:34:26-GMT02:00   (treated as +02:00)
-      2023-09-09:15:34:26-GMT-01:00
-    """
-    m = re.match(
-        r"^(?P<date>\d{4}-\d{2}-\d{2}):(?P<time>\d{2}:\d{2}:\d{2})-GMT(?P<off>[+-]?\d{2}:\d{2})$",
-        ts,
-    )
-    if not m:
-        raise ValueError(f"Invalid syncoid timestamp: {ts}")
-
-    dt_part = f"{m.group('date')} {m.group('time')}"
-    dt = datetime.datetime.strptime(dt_part, "%Y-%m-%d %H:%M:%S")
-
-    off = m.group("off")
-    # If syncoid writes "GMT02:00" (no sign), treat as +02:00
-    if off[0] not in "+-":
-        off = "+" + off
-
-    sign = 1 if off[0] == "+" else -1
-    hh = int(off[1:3])
-    mm = int(off[4:6])
-    tz = datetime.timezone(sign * datetime.timedelta(hours=hh, minutes=mm))
-
-    return dt.replace(tzinfo=tz)
-
-
-def delete_syncoid_snapshots(
-    logger: logging.Logger,
-    error_logger: logging.Logger,
-    dataset: str,
-    hostnames: List[str],
-    older_than: Optional[datetime.timedelta],
-    retain_count: int,
-    dry_run: bool,
-) -> None:
-    if not hostnames:
-        logger.info(f"[{dataset}] No hostnames provided. Skipping syncoid pruning.")
-        return
-
-    # Build one regex that matches any hostname in the list
-    # <dataset>@syncoid_<hostname>_<timestamp>
-    host_alt = "|".join(re.escape(h) for h in hostnames)
-    snap_regex = re.compile(
-        rf"^(?P<full>.+)@syncoid_(?P<host>{host_alt})_(?P<ts>\d{{4}}-\d{{2}}-\d{{2}}:\d{{2}}:\d{{2}}:\d{{2}}-GMT[+-]?\d{{2}}:\d{{2}})$"
-    )
-
-    proc = run_cmd(
-        ["zfs", "list", "-H", "-t", "snapshot", "-o", "name", dataset],
-        logger=logger,
-        error_logger=error_logger,
-        check=True,
-    )
-    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
-    if not lines:
-        return
-
-    # Group snapshots by hostname
-    by_host: dict[str, list[tuple[datetime.datetime, str]]] = {h: [] for h in hostnames}
-
-    for s in lines:
-        m = snap_regex.match(s)
-        if not m:
-            continue
-        host = m.group("host")
-        ts_str = m.group("ts")
-        try:
-            ts = parse_syncoid_ts(ts_str)
-        except Exception as e:
-            error_logger.error(f"Skipping snapshot with bad syncoid timestamp: {s} ({e})")
-            continue
-        by_host.setdefault(host, []).append((ts, s))
-
-    # Decide deletions per host
-    now_utc = datetime.datetime.now(datetime.timezone.utc)
-    cutoff_utc = (now_utc - older_than) if older_than else None
-
-    total_delete = 0
-
-    first_host_printed = True
-
-    for host, snaps in by_host.items():
-        if not snaps:
-            continue
-        
-        # Print a blank line between hosts
-        if not first_host_printed:
-            logger.info("")
-        first_host_printed = False
-
-        # Newest first
-        snaps.sort(key=lambda x: x[0].astimezone(datetime.timezone.utc), reverse=True)
-
-        keep_set = set()
-        if retain_count > 0:
-            keep_set = set(s for _, s in snaps[:retain_count])
-
-        if cutoff_utc is not None:
-            to_delete = [
-                s for ts, s in snaps
-                if (s not in keep_set and ts.astimezone(datetime.timezone.utc) < cutoff_utc)
-            ]
-            logger.info(
-                f"[{dataset}] host={host} matched={len(snaps)} retain={retain_count} cutoff_utc={cutoff_utc.isoformat()} delete={len(to_delete)}"
-            )
-        else:
-            # retain-only: delete all except keep_set
-            to_delete = [s for _, s in snaps if s not in keep_set]
-            logger.info(
-                f"[{dataset}] host={host} matched={len(snaps)} retain={retain_count} (no cutoff) delete={len(to_delete)}"
-            )
-
-        if to_delete:
-            log_blank_line(logger)
-        
-        for snap_name in to_delete:
-            if dry_run:
-                logger.info(f"[DRY-RUN] Would delete syncoid snapshot: {snap_name}")
-            else:
-                run_cmd(
-                    ["zfs", "destroy", snap_name],
-                    logger=logger,
-                    error_logger=error_logger,
-                    check=True,
-                )
-                logger.info(f"[{dataset}] Deleted syncoid snapshot: {snap_name}")
-
-        total_delete += len(to_delete)
-
-    if dry_run:
-        log_blank_line(logger)
-        logger.info(f"[{dataset}] DRY-RUN complete. Snapshots that WOULD be deleted: {total_delete}")
-    else:
-        log_blank_line(logger)
-        logger.info(f"[{dataset}] Syncoid pruning done. Deleted total: {total_delete}")
 
 def parse_older_than(value: str) -> datetime.timedelta:
     pattern = r'^(\d+)([dwm])$'
@@ -413,6 +250,135 @@ def parse_older_than(value: str) -> datetime.timedelta:
     raise argparse.ArgumentTypeError("Invalid value for --older-than. Use format 'Nd', 'Nw', or 'Nm' (N=integer).")
 
 
+def parse_name_note(name: str, note: str) -> tuple[str, str]:
+    """
+    Enforce safe snapshot tokens (no spaces, no @, no /, etc).
+    """
+    def _clean(token: str) -> str:
+        token = token.strip()
+        token = re.sub(r"[^A-Za-z0-9._-]+", "_", token)
+        token = token.strip("_")
+        if not token:
+            raise ValueError("name/note became empty after sanitizing")
+        return token
+
+    return _clean(name), _clean(note)
+
+
+def snapshot_timestamp_now() -> str:
+    return datetime.datetime.now().strftime("%Y-%m-%d_%H_%M_%S")
+
+
+def parse_snapshot_ts(ts: str) -> datetime.datetime:
+    # YYYY-MM-DD_HH_MM_SS
+    return datetime.datetime.strptime(ts, "%Y-%m-%d_%H_%M_%S")
+
+
+def create_named_snapshot(
+    logger: logging.Logger,
+    error_logger: logging.Logger,
+    dataset: str,
+    name: str,
+    note: str,
+) -> str:
+    ts = snapshot_timestamp_now()
+    snap = f"{dataset}@{name}_{note}_{ts}"
+    run_cmd(["zfs", "snapshot", snap], logger=logger, error_logger=error_logger, check=True)
+    logger.info(f"[{dataset}] Created snapshot: {snap}")
+    return snap
+
+
+def delete_named_snapshots(
+    logger: logging.Logger,
+    error_logger: logging.Logger,
+    dataset: str,
+    name: str,
+    older_than: Optional[datetime.timedelta],
+    retain_count: int,
+    dry_run: bool,
+) -> None:
+    """
+    Matches snapshots like:
+      dataset@<Name>_<Note>_<YYYY-MM-DD_HH_MM_SS>
+
+    IMPORTANT:
+      - It matches by "<Name>_" prefix
+      - It ignores the Note during matching/deletion decisions
+      - It uses the parsed timestamp for older-than cutoff
+    """
+    # Full: <dataset>@<name>_<note>_<ts>
+    # Delete logic ignores <note>, but still requires _<ts> at the end.
+    snap_regex = re.compile(
+        rf"^(?P<full>{re.escape(dataset)}@)(?P<name>{re.escape(name)})_(?P<note>.+)_(?P<ts>\d{{4}}-\d{{2}}-\d{{2}}_\d{{2}}_\d{{2}}_\d{{2}})$"
+    )
+
+    proc = run_cmd(
+        ["zfs", "list", "-H", "-t", "snapshot", "-o", "name", dataset],
+        logger=logger,
+        error_logger=error_logger,
+        check=True,
+    )
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return
+
+    snaps: list[tuple[datetime.datetime, str]] = []
+    for s in lines:
+        m = snap_regex.match(s)
+        if not m:
+            continue
+        try:
+            ts = parse_snapshot_ts(m.group("ts"))
+        except Exception as e:
+            error_logger.error(f"Skipping snapshot with bad timestamp: {s} ({e})")
+            continue
+        snaps.append((ts, s))
+
+    if not snaps:
+        logger.info(f"[{dataset}] No snapshots found for name='{name}'.")
+        return
+
+    # newest first
+    snaps.sort(key=lambda x: x[0], reverse=True)
+
+    keep_set = set()
+    if retain_count > 0:
+        keep_set = set(s for _, s in snaps[:retain_count])
+
+    cutoff = None
+    if older_than:
+        cutoff = datetime.datetime.now() - older_than
+
+    if cutoff is not None:
+        to_delete = [s for ts, s in snaps if (s not in keep_set and ts < cutoff)]
+        logger.info(
+            f"[{dataset}] name={name} matched={len(snaps)} retain={retain_count} cutoff={cutoff.isoformat()} delete={len(to_delete)}"
+        )
+    else:
+        to_delete = [s for _, s in snaps if s not in keep_set]
+        logger.info(
+            f"[{dataset}] name={name} matched={len(snaps)} retain={retain_count} (no cutoff) delete={len(to_delete)}"
+        )
+
+    if to_delete:
+        log_blank_line(logger)
+
+    total_delete = 0
+    for snap_name in to_delete:
+        if dry_run:
+            logger.info(f"[DRY-RUN] Would delete snapshot: {snap_name}")
+        else:
+            run_cmd(["zfs", "destroy", snap_name], logger=logger, error_logger=error_logger, check=True)
+            logger.info(f"[{dataset}] Deleted snapshot: {snap_name}")
+        total_delete += 1
+
+    log_blank_line(logger)
+    if dry_run:
+        logger.info(f"[{dataset}] DRY-RUN complete. Snapshots that WOULD be deleted: {total_delete}")
+    else:
+        logger.info(f"[{dataset}] Pruning done. Deleted total: {total_delete}")
+
+
 def delete_old_files(
     logger: logging.Logger,
     error_logger: logging.Logger,
@@ -422,13 +388,6 @@ def delete_old_files(
     retain_count: int,
     dry_run: bool,
 ) -> None:
-    """
-    Log deletion rules mirror snapshot pruning:
-      - If retain_count > 0: always keep newest retain_count timestamp groups.
-      - If older_than is provided: delete groups older than cutoff (excluding kept).
-      - If older_than is NOT provided: delete everything not in keep_set (retain-only).
-      - If older_than is None AND retain_count == 0: do nothing.
-    """
     if older_than is None and retain_count <= 0:
         return
 
@@ -454,7 +413,6 @@ def delete_old_files(
     if not files_by_ts:
         return
 
-    # Newest first
     all_dates = sorted(files_by_ts.keys(), reverse=True)
 
     keep_set = set()
@@ -479,44 +437,41 @@ def delete_old_files(
                 except Exception as e:
                     error_logger.error(f"Failed to delete file: {filename}. Error: {e}")
 
-def script_base_name() -> str:
-    base = os.path.splitext(os.path.basename(__file__))[0]
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", base)
 
 def main():
-    # Get scripts name
     default_script_name = script_base_name()
-    
-    # Argument parsing
+
     parser = argparse.ArgumentParser(
-        description="Delete syncoid snapshots for ZFS datasets (delete-only)."
+        description="Create/prune ZFS snapshots named <Name>_<Note>_<YYYY-MM-DD_HH_MM_SS> (delete ignores Note, uses date)."
     )
 
-    # Required arguments
-    parser.add_argument('-c', '--command', choices=['delete', 'dry-run'], required=True, 
-                        help='Command: delete')
-    
-    parser.add_argument('-d', '--datasets-file', required=True, 
+    parser.add_argument(
+        '-c', '--command',
+        choices=['create', 'create+delete', 'delete-only', 'dry-run'],
+        required=True,
+        help="create = create snapshots only | delete = create then prune | delete-only = prune only | dry-run = show what would be pruned"
+    )
+
+    parser.add_argument('-d', '--datasets-file', required=True,
                         help='Path to the file containing the dataset names')
-    
-    # NEW: syncoid hosts file
-    parser.add_argument('-s', "--syncoid-hosts-file", required=True, 
-                        help="File containing hostnames (one per line) to match syncoid_<hostname>_* snapshots")
-    
-    # NEW: optional older-than
+
+    # NEW: naming controls
+    parser.add_argument('-n', '--name', required=True,
+                        help="Snapshot Name token (used as prefix).")
+
+    parser.add_argument('--note', default="run",
+                        help="Snapshot Note token (ignored for matching/pruning). Default: run")
+
     parser.add_argument('-o', '--older-than', type=parse_older_than, required=False,
                         help="Delete snapshots/logs older than 'Nd', 'Nw', or 'Nm' (N=integer)")
 
-    # NEW: optional retain-count (default 0)
     parser.add_argument('-r', '--retain-count', type=int, default=0,
-                        help='Number of newest snapshots/log groups to retain (default: 0)')
+                        help='Number of newest snapshots to retain (default: 0)')
 
-    # NEW: custom snapshot/log prefix
-    parser.add_argument('-l', "--log-prefix", default=default_script_name, 
+    parser.add_argument('-l', "--log-prefix", default=default_script_name,
                         help="Prefix used for log file names (default: script filename)")
 
-    # NEW: send email notification
-    parser.add_argument('-m', '--send-mail', metavar='EMAIL', 
+    parser.add_argument('-m', '--send-mail', metavar='EMAIL',
                         help='Send an email notification to the specified email address')
 
     parser.add_argument(
@@ -525,19 +480,24 @@ def main():
         action="store_true",
         help="Also send email when the run completes successfully (default: mail on error only)",
     )
-    
+
     args = parser.parse_args()
 
     prefix = args.log_prefix
     retain_count = max(int(args.retain_count or 0), 0)
-    older_than = args.older_than  # Optional[datetime.timedelta]
+    older_than = args.older_than
+
+    # sanitize name/note for safe snapshot tokens
+    try:
+        snap_name, snap_note = parse_name_note(args.name, args.note)
+    except Exception as e:
+        print(f"Invalid --name/--note: {e}", file=sys.stderr)
+        sys.exit(2)
 
     log_date = datetime.datetime.now().strftime('%Y-%m-%d_%H_%M_%S')
 
     SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
     preferred_log_folder = os.path.join(SCRIPT_DIR, "logs")
-    
-    # tmp fallback folder also uses script name (unique per script)
     log_folder = pick_log_folder(preferred_log_folder, tmp_name=default_script_name)
 
     logger, error_logger, err_filepath = setup_logger(log_folder, log_date, prefix)
@@ -551,54 +511,72 @@ def main():
 
         try:
             if args.send_mail:
-                MailTo(logger, error_logger, recipient=args.send_mail, log_folder=log_folder, prefix=prefix)
+                MailTo(
+                    logger, error_logger,
+                    recipient=args.send_mail,
+                    log_folder=log_folder,
+                    prefix=prefix,
+                    subject="Snapshot run FAILED (not root) - logs attached",
+                    intro=msg,
+                )
         except Exception as mail_e:
             error_logger.error(f"Additionally failed to send mail: {mail_e}")
 
         sys.exit(1)
 
-    # Read datasets from file
     with open(args.datasets_file, "r", encoding="utf-8") as file:
         datasets = [ln.strip() for ln in file.read().splitlines() if ln.strip()]
 
-    # Read syncoid hostnames if provided
-    syncoid_hosts = []
-    if args.syncoid_hosts_file:
-        syncoid_hosts = read_hostnames(args.syncoid_hosts_file)
-
-    dry_run = args.dry_run = (args.command == 'dry-run')
-
+    dry_run = (args.command == 'dry-run')
     success = False
 
     try:
-        if args.command == 'dry-run':
+        if args.command == 'create':
+            print_separator(logger)
+            logger.info("Creating snapshots...")
+            print_separator(logger)
             for dataset in datasets:
-                delete_syncoid_snapshots(logger, error_logger, dataset, syncoid_hosts, older_than, retain_count, dry_run)
+                create_named_snapshot(logger, error_logger, dataset, snap_name, snap_note)
                 print_separator(logger)
-            print_separator(logger)
+            logger.info("Snapshot create completed.")
+            success = True
+
+        elif args.command in ('create+delete', 'delete-only', 'dry-run'):
+            if args.command == 'create+delete':
+                print_separator(logger)
+                logger.info("Creating snapshots (before prune)...")
+                print_separator(logger)
+                for dataset in datasets:
+                    create_named_snapshot(logger, error_logger, dataset, snap_name, snap_note)
+                    print_separator(logger)
 
             print_separator(logger)
-            logger.info("Snapshot dry-run completed.")
-
-        elif args.command == 'delete':
-            print_separator(logger)
-            logger.info("Starting snapshot deletion...")
+            if dry_run:
+                logger.info("Starting snapshot prune (dry-run)...")
+            else:
+                logger.info("Starting snapshot prune...")
             print_separator(logger)
 
             for dataset in datasets:
-                delete_syncoid_snapshots(logger, error_logger, dataset, syncoid_hosts, older_than, retain_count, dry_run)
+                delete_named_snapshots(
+                    logger, error_logger,
+                    dataset=dataset,
+                    name=snap_name,
+                    older_than=older_than,
+                    retain_count=retain_count,
+                    dry_run=dry_run,
+                )
                 print_separator(logger)
 
-            print_separator(logger)
-            logger.info("Snapshot deletion completed.")
-        
-        success = True
+            logger.info("Snapshot prune completed.")
+            success = True
 
     except Exception as e:
         error_logger.error(f"Fatal error: {e}")
         raise
 
     finally:
+        # Mail on failure
         if args.send_mail and not success:
             MailTo(
                 logger,
@@ -606,11 +584,11 @@ def main():
                 recipient=args.send_mail,
                 log_folder=log_folder,
                 prefix=prefix,
-                subject="Syncoid cleanup FAILED - logs attached",
-                intro="Cleanup failed. See attached logs.",
+                subject="Snapshot run FAILED - logs attached",
+                intro="Run failed. See attached logs.",
             )
 
-        # Send mail on SUCCESS only if explicitly requested
+        # Mail on success only if requested
         elif args.send_mail and success and args.mail_on_success:
             MailTo(
                 logger,
@@ -618,8 +596,8 @@ def main():
                 recipient=args.send_mail,
                 log_folder=log_folder,
                 prefix=prefix,
-                subject="Syncoid cleanup SUCCESS - logs attached",
-                intro="Cleanup completed successfully. Logs attached.",
+                subject="Snapshot run SUCCESS - logs attached",
+                intro="Run completed successfully. Logs attached.",
             )
 
         if success:
