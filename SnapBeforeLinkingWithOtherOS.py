@@ -10,6 +10,27 @@ import sys
 from typing import List, Tuple, Optional
 import tempfile
 
+VERSION = "0.0.1"
+
+
+def application_path() -> str:
+    """Use the installed executable location for persistent logs in frozen builds."""
+    return os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)
+
+
+def system_command_env():
+    """Restore Linux's original library lookup for external zfs/mail commands."""
+    if not getattr(sys, "frozen", False):
+        return None  # Preserve normal environment inheritance when run from source.
+    env = os.environ.copy()
+    original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+    if original is None:
+        env.pop("LD_LIBRARY_PATH", None)
+    else:
+        env["LD_LIBRARY_PATH"] = original
+    return env
+
+
 def setup_logger(log_folder: str, log_date: str, prefix: str) -> Tuple[logging.Logger, logging.Logger, str]:
     """
     Creates two loggers:
@@ -91,7 +112,7 @@ def pick_log_folder(script_log_folder: str, tmp_name: str) -> str:
 
 def script_base_name() -> str:
     """Return script name without extension, safe for filenames."""
-    base = os.path.splitext(os.path.basename(__file__))[0]
+    base = os.path.splitext(os.path.basename(application_path()))[0]
     return re.sub(r"[^A-Za-z0-9._-]+", "_", base)
 
 
@@ -119,6 +140,7 @@ def run_cmd(
         cmd,
         capture_output=True,
         text=True,
+        env=system_command_env(),
     )
 
     stdout = (proc.stdout or "").strip()
@@ -166,7 +188,8 @@ def send_mail(subject, body, recipient, attachment_files=None):
         for file in attachment_files:
             mail_command.extend(['--attach', file])
 
-    process = subprocess.Popen(mail_command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    process = subprocess.Popen(mail_command, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                               env=system_command_env())
     _, stderr_output = process.communicate(input=body.encode())
     return process.returncode, stderr_output.decode().strip()
 
@@ -444,12 +467,13 @@ def main():
     parser = argparse.ArgumentParser(
         description="Create/prune ZFS snapshots named <Name>_<Note>_<YYYY-MM-DD_HH_MM_SS> (delete ignores Note, uses date)."
     )
+    parser.add_argument('--version', action='version', version=f'%(prog)s {VERSION}')
 
     parser.add_argument(
         '-c', '--command',
         choices=['create', 'create+delete', 'delete-only', 'dry-run'],
         required=True,
-        help="create = create snapshots only | delete = create then prune | delete-only = prune only | dry-run = show what would be pruned"
+        help="create = create snapshots only | create+delete = create then prune | delete-only = prune only | dry-run = show what would be pruned"
     )
 
     parser.add_argument('-d', '--datasets-file', required=True,
@@ -496,7 +520,7 @@ def main():
 
     log_date = datetime.datetime.now().strftime('%Y-%m-%d_%H_%M_%S')
 
-    SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+    SCRIPT_DIR = os.path.dirname(application_path())
     preferred_log_folder = os.path.join(SCRIPT_DIR, "logs")
     log_folder = pick_log_folder(preferred_log_folder, tmp_name=default_script_name)
 

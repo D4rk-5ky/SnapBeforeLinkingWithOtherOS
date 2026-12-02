@@ -1,0 +1,21 @@
+# Python virtual environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Temporary PyInstaller outputs (the selected binary lives in downloads/)
+/build/
+/dist/
+*.spec
+
+# Local operational data and credentials
+/logs/
+*.log
+*.err
+*.digest
+.env
+.env.*
+/datasets.local.txt
