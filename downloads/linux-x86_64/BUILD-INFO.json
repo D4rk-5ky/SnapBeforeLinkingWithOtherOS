@@ -1,0 +1,70 @@
+{
+  "application": "SnapBeforeLinkingWithOtherOS",
+  "version": "0.0.1",
+  "build_date": "2026-12-02",
+  "platform": "Linux x86_64",
+  "build_glibc": "2.43",
+  "compatibility": "Tested on glibc 2.43; older glibc compatibility is not claimed. Rebuild on the oldest supported target Linux system.",
+  "python": "3.14.4",
+  "pyinstaller": "6.22.3",
+  "build_command": "./build.sh",
+  "pip_packages": [
+    "altgraph==0.17.5",
+    "packaging==26.4",
+    "pyinstaller==6.22.3",
+    "pyinstaller-hooks-contrib==2026.10",
+    "setuptools==84.2.1"
+  ],
+  "source_sha256": "ae0adce799939cb3e370d5044cf50bdadf451c797e95835ef3e5951359ce6ac7",
+  "dependencies_sha256": "5cc60180b48de505d4df8d5860e829cdf45a03e848460b7c81ac10e83c5f06af",
+  "executable": {
+    "name": "SnapBeforeLinkingWithOtherOS",
+    "bytes": 9301520,
+    "sha256": "e86a6bfd61e1fa2de3f8e8c6aa9a63dbeefeb5c0049666fce9a9d6b830dc97da"
+  },
+  "verification": {
+    "unit_tests": 11,
+    "unit_tests_passed": true,
+    "cli_and_nonroot_checks": [
+      {
+        "args": [
+          "--help"
+        ],
+        "exit": 0,
+        "without_python_or_venv_on_PATH": true
+      },
+      {
+        "args": [
+          "--version"
+        ],
+        "exit": 0,
+        "without_python_or_venv_on_PATH": true
+      },
+      {
+        "args": [],
+        "exit": 2,
+        "without_python_or_venv_on_PATH": true
+      },
+      {
+        "args": [
+          "--not-a-real-flag"
+        ],
+        "exit": 2,
+        "without_python_or_venv_on_PATH": true
+      },
+      {
+        "case": "non-root guard",
+        "exit": 1,
+        "logs_persist_next_to_installed_executable": true,
+        "no_ZFS_or_mail_available": true
+      }
+    ],
+    "privacy_scan": {
+      "byte_sections_scanned": 317,
+      "personal_value_matches": [],
+      "credential_candidates": [],
+      "method": "outer executable plus decompressed CArchive/PYZ and ZIP bytes; no embedded code execution"
+    },
+    "real_storage_or_mail_operations_tested": false
+  }
+}
